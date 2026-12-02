@@ -98,7 +98,7 @@ def arbitrage_scan():
 
     return jsonify({
         "mode": "DEMO",
-        "scanned_markets": engine.scanned,
+        "scanned_markets": len(engine.books),
         "opportunities": opportunities
     })
 
