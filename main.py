@@ -22,7 +22,7 @@ lock = threading.Lock()
 # Binance LIVE WebSocket
 async def binance_stream():
 
-        url = "wss://stream.binance.com:9443/ws/!bookTicker"
+        url = "wss://data-stream.binance.vision/ws/!bookTicker"
 
     while True:
         try:
