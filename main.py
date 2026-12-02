@@ -19,7 +19,6 @@ market_status = {
 
 lock = threading.Lock()
 
-
 # Binance LIVE WebSocket
 async def binance_stream():
 
