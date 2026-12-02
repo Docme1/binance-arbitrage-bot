@@ -1,7 +1,8 @@
 import time
+import json
+import urllib.request
 from itertools import permutations
 
-# DEMO SETTINGS
 START_BALANCE = 100.0
 TRADING_FEE = 0.001
 MIN_PROFIT_PERCENT = 0.15
@@ -12,8 +13,42 @@ class TriangularArbitrage:
     def __init__(self):
         self.books = {}
         self.opportunities = []
-        self.scanned = 0
         self.last_scan = 0
+        self.pairs = {}
+        self.load_pairs()
+
+    def load_pairs(self):
+        url = "https://api.binance.com/api/v3/exchangeInfo"
+
+        try:
+            request = urllib.request.Request(
+                url,
+                headers={"User-Agent": "Mozilla/5.0"}
+            )
+
+            with urllib.request.urlopen(
+                request, timeout=15
+            ) as response:
+                data = json.loads(response.read())
+
+            for item in data["symbols"]:
+                if item["status"] != "TRADING":
+                    continue
+
+                if not item["isSpotTradingAllowed"]:
+                    continue
+
+                symbol = item["symbol"]
+
+                self.pairs[symbol] = {
+                    "base": item["baseAsset"],
+                    "quote": item["quoteAsset"]
+                }
+
+            print("Binance pairs loaded:", len(self.pairs))
+
+        except Exception as error:
+            print("Exchange info error:", error)
 
     def update_book(self, symbol, bid, bid_qty,
                     ask, ask_qty):
@@ -32,42 +67,36 @@ class TriangularArbitrage:
 
         for symbol, book in self.books.items():
 
-            # BASE and QUOTE assets
-            assets = [
-                "USDT", "BTC", "ETH", "BNB",
-                "FDUSD", "USDC", "XRP",
-                "SOL", "TRX", "ADA", "DOGE"
-            ]
+            pair = self.pairs.get(symbol)
 
-            for quote in assets:
+            if not pair:
+                continue
 
-                if symbol.endswith(quote):
-                    base = symbol[:-len(quote)]
+            base = pair["base"]
+            quote = pair["quote"]
 
-                    if not base or base not in assets:
-                        continue
+            if book["bid"] <= 0 or book["ask"] <= 0:
+                continue
 
-                    if book["bid"] <= 0 or book["ask"] <= 0:
-                        continue
+            if book["bid_qty"] <= 0 or book["ask_qty"] <= 0:
+                continue
 
-                    if book["bid_qty"] <= 0 or book["ask_qty"] <= 0:
-                        continue
+            if time.time() - book["updated"] > 15:
+                continue
 
-                    routes.setdefault(base, []).append({
-                        "to": quote,
-                        "rate": book["bid"] * (1 - TRADING_FEE),
-                        "capacity": book["bid_qty"],
-                        "symbol": symbol,
-                        "side": "SELL"
-                    })
+            routes.setdefault(base, []).append({
+                "to": quote,
+                "rate": book["bid"] * (1 - TRADING_FEE),
+                "capacity": book["bid_qty"],
+                "symbol": symbol
+            })
 
-                    routes.setdefault(quote, []).append({
-                        "to": base,
-                        "rate": (1 / book["ask"]) * (1 - TRADING_FEE),
-                        "capacity": book["ask_qty"] * book["ask"],
-                        "symbol": symbol,
-                        "side": "BUY"
-                    })
+            routes.setdefault(quote, []).append({
+                "to": base,
+                "rate": (1 / book["ask"]) * (1 - TRADING_FEE),
+                "capacity": book["ask"] * book["ask_qty"],
+                "symbol": symbol
+            })
 
         return routes
 
@@ -79,7 +108,8 @@ class TriangularArbitrage:
         start_asset = "USDT"
 
         first_assets = set(
-            edge["to"] for edge in routes.get(start_asset, [])
+            edge["to"]
+            for edge in routes.get(start_asset, [])
         )
 
         for asset_a, asset_b in permutations(first_assets, 2):
@@ -89,30 +119,30 @@ class TriangularArbitrage:
                  if e["to"] == asset_a), None
             )
 
-            if not first:
-                continue
-
             second = next(
                 (e for e in routes.get(asset_a, [])
                  if e["to"] == asset_b), None
             )
-
-            if not second:
-                continue
 
             third = next(
                 (e for e in routes.get(asset_b, [])
                  if e["to"] == start_asset), None
             )
 
-            if not third:
+            if not first or not second or not third:
+                continue
+
+            if len({
+                first["symbol"],
+                second["symbol"],
+                third["symbol"]
+            }) != 3:
                 continue
 
             amount = START_BALANCE
             valid = True
-            steps = [first, second, third]
 
-            for step in steps:
+            for step in [first, second, third]:
 
                 if amount > step["capacity"]:
                     valid = False
@@ -144,7 +174,6 @@ class TriangularArbitrage:
                     "mode": "DEMO"
                 })
 
-        self.scanned += 1
         self.last_scan = time.time()
 
         self.opportunities = sorted(
