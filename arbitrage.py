@@ -18,7 +18,7 @@ class TriangularArbitrage:
         self.load_pairs()
 
     def load_pairs(self):
-        url = "https://api.binance.com/api/v3/exchangeInfo"
+        url = "https://data-api.binance.vision/api/v3/exchangeInfo"
 
         try:
             request = urllib.request.Request(
