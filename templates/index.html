@@ -1,67 +1,151 @@
 <!DOCTYPE html>
 <html>
 <head>
-    <title>Afaq AI Arbitrage Bot</title>
     <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>AI Binance Arbitrage Bot</title>
+
     <style>
         body {
-            background: #101827;
+            background: #101522;
             color: white;
             font-family: Arial;
-            padding: 20px;
+            padding: 15px;
         }
+
+        h1 {
+            color: #f0b90b;
+            text-align: center;
+        }
+
         .card {
-            background: #1e293b;
+            background: #1c2638;
             padding: 18px;
             margin: 12px 0;
             border-radius: 12px;
         }
-        h1 { color: #38bdf8; }
-        .green { color: #22c55e; }
-        button {
-            padding: 14px;
+
+        .value {
+            font-size: 25px;
+            color: #00d395;
+        }
+
+        table {
             width: 100%;
-            border: none;
-            border-radius: 8px;
-            background: #22c55e;
-            font-size: 17px;
-            margin-top: 10px;
+            border-collapse: collapse;
+        }
+
+        th, td {
+            padding: 12px 5px;
+            border-bottom: 1px solid #354158;
+            text-align: left;
+        }
+
+        th {
+            color: #f0b90b;
+        }
+
+        .green {
+            color: #00d395;
+        }
+
+        .red {
+            color: #ff5263;
         }
     </style>
 </head>
+
 <body>
 
-<h1>AFAQ AI ARBITRAGE</h1>
+<h1>BINANCE AI ARBITRAGE BOT</h1>
 
 <div class="card">
-    <h2>BOT STATUS</h2>
-    <h3 class="green">DEMO MODE</h3>
-    <p>Real Trading: OFF</p>
+    <h3>Connection Status</h3>
+    <div id="connection">Connecting...</div>
 </div>
 
 <div class="card">
-    <h3>Virtual Balance</h3>
-    <h2>$100.00</h2>
+    <h3>Markets Scanned</h3>
+    <div class="value" id="markets">0</div>
 </div>
 
 <div class="card">
-    <h3>Market Scanner</h3>
-    <p>Markets: Waiting for connection</p>
-    <p>Live BTC Price: Waiting</p>
+    <h3>Demo Balance</h3>
+    <div class="value">$100.00</div>
+    <p>DEMO MODE</p>
 </div>
 
 <div class="card">
-    <h3>Trading Statistics</h3>
-    <p>Total Trades: 0</p>
-    <p>Winning Trades: 0</p>
-    <p>Losing Trades: 0</p>
-    <p>Profit/Loss: $0.00</p>
+    <h3>Live Binance Prices</h3>
+
+    <table>
+        <thead>
+            <tr>
+                <th>Pair</th>
+                <th>Price</th>
+            </tr>
+        </thead>
+
+        <tbody id="prices">
+            <tr><td colspan="2">Loading...</td></tr>
+        </tbody>
+    </table>
 </div>
 
-<div class="card">
-    <h3>Arbitrage Opportunities</h3>
-    <p>Waiting for market data...</p>
-</div>
+<script>
+
+async function updateDashboard() {
+
+    try {
+
+        const statusResponse =
+            await fetch('/api/status');
+
+        const status =
+            await statusResponse.json();
+
+        document.getElementById('connection').innerHTML =
+            status.connected
+            ? '<span class="green">CONNECTED</span>'
+            : '<span class="red">DISCONNECTED</span>';
+
+        document.getElementById('markets').innerText =
+            status.markets;
+
+        const priceResponse =
+            await fetch('/api/prices');
+
+        const prices =
+            await priceResponse.json();
+
+        const tbody =
+            document.getElementById('prices');
+
+        const sorted =
+            Object.entries(prices)
+            .sort((a, b) => b[1].volume - a[1].volume)
+            .slice(0, 50);
+
+        tbody.innerHTML = sorted.map(item => `
+            <tr>
+                <td>${item[0]}</td>
+                <td>${item[1].price}</td>
+            </tr>
+        `).join('');
+
+    } catch(error) {
+
+        document.getElementById('connection').innerText =
+            'Connection Error';
+
+    }
+
+}
+
+updateDashboard();
+
+setInterval(updateDashboard, 1000);
+
+</script>
 
 </body>
 </html>
