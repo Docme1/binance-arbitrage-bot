@@ -23,7 +23,7 @@ lock = threading.Lock()
 # Binance LIVE WebSocket
 async def binance_stream():
 
-    url = "wss://stream.binance.com:9443/ws/!miniTicker@arr"
+        url = "wss://stream.binance.com:9443/ws/!bookTicker"
 
     while True:
         try:
@@ -36,17 +36,31 @@ async def binance_stream():
 
                 while True:
                     data = await ws.recv()
-                    tickers = json.loads(data)
+                    ticker = json.loads(data)
+
+                    symbol = ticker.get("s")
+
+                    if not symbol:
+                        continue
+
+                    bid = float(ticker["b"])
+                    bid_qty = float(ticker["B"])
+                    ask = float(ticker["a"])
+                    ask_qty = float(ticker["A"])
 
                     with lock:
-                        for ticker in tickers:
-                            symbol = ticker.get("s")
+                        prices[symbol] = {
+                            "price": (bid + ask) / 2,
+                            "volume": bid_qty
+                        }
 
-                            if symbol and symbol.endswith("USDT"):
-                                prices[symbol] = {
-                                    "price": float(ticker["c"]),
-                                    "volume": float(ticker["v"])
-                                }
+                        engine.update_book(
+                            symbol,
+                            bid,
+                            bid_qty,
+                            ask,
+                            ask_qty
+                        )
 
                         market_status["markets"] = len(prices)
                         market_status["last_update"] = time.time()
