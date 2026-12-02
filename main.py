@@ -93,7 +93,15 @@ def status():
 def get_prices():
     with lock:
         return jsonify(prices)
+@app.route("/api/arbitrage")
+def arbitrage_scan():
+    opportunities = engine.scan()
 
+    return jsonify({
+        "mode": "DEMO",
+        "scanned_markets": engine.scanned,
+        "opportunities": opportunities
+    })
 
 # Health check
 @app.route("/health")
