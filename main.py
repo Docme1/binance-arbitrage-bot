@@ -6,7 +6,7 @@ import asyncio
 import websockets
 
 from flask import Flask, jsonify, render_template
-
+from arbitrage import engine
 app = Flask(__name__)
 
 # Market data storage
