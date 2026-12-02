@@ -90,9 +90,63 @@
         </tbody>
     </table>
 </div>
+<div class="card">
+    <h3>Triangular Arbitrage Opportunities</h3>
 
+    <p>Mode: <span class="green">DEMO</span></p>
+
+    <p>Markets Scanned:
+        <span id="scanned">0</span>
+    </p>
+
+    <table>
+        <thead>
+            <tr>
+                <th>Route</th>
+                <th>Profit %</th>
+                <th>Profit $</th>
+            </tr>
+        </thead>
+
+        <tbody id="opportunities">
+            <tr>
+                <td colspan="3">Scanning...</td>
+            </tr>
+        </tbody>
+    </table>
+</div>
 <script>
+async function updateArbitrage() {
 
+    try {
+
+        const response = await fetch('/api/arbitrage');
+        const data = await response.json();
+
+        document.getElementById('scanned').innerText =
+            data.scanned_markets;
+
+        const tbody =
+            document.getElementById('opportunities');
+
+        if (data.opportunities.length === 0) {
+            tbody.innerHTML =
+                '<tr><td colspan="3">No opportunity found</td></tr>';
+            return;
+        }
+
+        tbody.innerHTML = data.opportunities.map(item => `
+            <tr>
+                <td>${item.route}</td>
+                <td>${item.profit_percent}%</td>
+                <td>$${item.profit}</td>
+            </tr>
+        `).join('');
+
+    } catch (error) {
+        console.log('Scanner error:', error);
+    }
+}
 async function updateDashboard() {
 
     try {
@@ -144,7 +198,8 @@ async function updateDashboard() {
 updateDashboard();
 
 setInterval(updateDashboard, 1000);
-
+updateArbitrage();
+setInterval(updateArbitrage, 1000);
 </script>
 
 </body>
