@@ -13,14 +13,19 @@ app = Flask(__name__)
 BASE_URL = "https://data-api.binance.vision"
 WS_URL = "wss://data-stream.binance.vision/ws/!bookTicker"
 
-DEMO_BALANCE = 100.0
+START_BALANCE = 100.0
 FEE = 0.001
+SCAN_INTERVAL = 1.0
 
-prices = {}
 markets = []
+prices = {}
 opportunities = []
-last_update = 0
+
 connected = False
+last_update = 0
+last_scan = 0
+
+lock = threading.Lock()
 
 
 def load_markets():
@@ -28,7 +33,7 @@ def load_markets():
 
     response = requests.get(
         BASE_URL + "/api/v3/exchangeInfo",
-        timeout=20
+        timeout=30
     )
     response.raise_for_status()
 
@@ -42,11 +47,7 @@ def load_markets():
         }
         for item in data["symbols"]
         if item["status"] == "TRADING"
-        and item["quoteAsset"] == "USDT"
-        or (
-            item["status"] == "TRADING"
-            and item["baseAsset"] == "USDT"
-        )
+        and item["isSpotTradingAllowed"]
     ]
 
     return len(markets)
@@ -59,62 +60,96 @@ def update_price(data):
     if not symbol:
         return
 
-    prices[symbol] = {
-        "bid": float(data.get("b", 0)),
-        "ask": float(data.get("a", 0)),
-        "bid_qty": float(data.get("B", 0)),
-        "ask_qty": float(data.get("A", 0))
-    }
+    try:
+        price = {
+            "bid": float(data["b"]),
+            "ask": float(data["a"]),
+            "bid_qty": float(data["B"]),
+            "ask_qty": float(data["A"])
+        }
 
-    last_update = time.time()
+        with lock:
+            prices[symbol] = price
+            last_update = time.time()
+
+    except (ValueError, KeyError):
+        pass
+
+
+def get_conversion_rate(source, target):
+    """
+    Returns how many target units are received
+    for one source unit, before fees.
+    """
+
+    direct = source + target
+    reverse = target + source
+
+    p = prices.get(direct)
+
+    if p and p["bid"] > 0:
+        return p["bid"]
+
+    p = prices.get(reverse)
+
+    if p and p["ask"] > 0:
+        return 1 / p["ask"]
+
+    return None
 
 
 def scan_opportunities():
-    global opportunities
+    global opportunities, last_scan
+
+    with lock:
+        price_snapshot = dict(prices)
 
     results = []
-    usdt_pairs = {
-        market["base"]: market["symbol"]
+
+    usdt_assets = {
+        market["base"]
         for market in markets
         if market["quote"] == "USDT"
     }
 
-    for market in markets:
+    cross_markets = [
+        market for market in markets
+        if market["base"] in usdt_assets
+        and market["quote"] in usdt_assets
+        and market["base"] != market["quote"]
+    ]
+
+    for market in cross_markets:
+
         a = market["base"]
         b = market["quote"]
 
-        if b == "USDT" or a == "USDT":
+        first_price = price_snapshot.get(a + "USDT")
+        third_price = price_snapshot.get(b + "USDT")
+        cross_price = price_snapshot.get(market["symbol"])
+
+        if not first_price or not third_price or not cross_price:
             continue
 
-        first = usdt_pairs.get(a)
-        third = usdt_pairs.get(b)
-
-        if not first or not third:
+        if min(
+            first_price["ask"],
+            cross_price["bid"],
+            third_price["bid"]
+        ) <= 0:
             continue
 
-        if (
-            first not in prices
-            or market["symbol"] not in prices
-            or third not in prices
-        ):
-            continue
+        amount = START_BALANCE
 
-        p1 = prices[first]
-        p2 = prices[market["symbol"]]
-        p3 = prices[third]
-
-        if min(p1["ask"], p2["bid"], p3["bid"]) <= 0:
-            continue
-
-        amount = DEMO_BALANCE
-
-        coin_a = amount / p1["ask"]
+        # USDT -> A
+        coin_a = amount / first_price["ask"]
         coin_a *= (1 - FEE)
 
-        coin_b = coin_a * p2["bid"]
+        # A -> B
+        coin_b = coin_a * cross_price["bid"]
         coin_b *= (1 - FEE)
 
-        final_usdt = coin_b * p3["bid"]
+        # B -> USDT
+        final_usdt = coin_b * third_price["bid"]
         final_usdt *= (1 - FEE)
 
         profit = final_usdt - amount
@@ -122,17 +157,20 @@ def scan_opportunities():
 
         if profit > 0:
             results.append({
-                "route": f"USDT → {a} → {b} → USDT",
-                "profit": round(profit, 4),
-                "percent": round(percent, 4),
-                "final_balance": round(final_usdt, 4)
+                "route": f"USDT -> {a} -> {b} -> USDT",
+                "profit": round(profit, 6),
+                "percent": round(percent, 5),
+                "final_balance": round(final_usdt, 6)
             })
 
-    opportunities = sorted(
-        results,
-        key=lambda x: x["profit"],
-        reverse=True
-    )[:20]
+    with lock:
+        opportunities = sorted(
+            results,
+            key=lambda x: x["profit"],
+            reverse=True
+        )[:20]
+
+        last_scan = time.time()
 
 
 async def websocket_loop():
@@ -142,16 +180,21 @@ async def websocket_loop():
         try:
             async with websockets.connect(
                 WS_URL,
-                ping_interval=20
+                ping_interval=20,
+                ping_timeout=20,
+                close_timeout=10
             ) as ws:
 
                 connected = True
+                print("Binance live feed connected")
 
                 async for message in ws:
                     data = json.loads(message)
-                    update_price(data)
 
-                    if len(prices) % 20 == 0:
+                    if isinstance(data, dict):
+                        update_price(data)
+
+                    if time.time() - last_scan >= SCAN_INTERVAL:
                         scan_opportunities()
 
         except Exception as error:
@@ -167,56 +210,96 @@ def start_feed():
 @app.route("/")
 def home():
     return render_template_string("""
+    <!DOCTYPE html>
     <html>
     <head>
-        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <meta name="viewport"
+              content="width=device-width, initial-scale=1">
         <title>Binance Arbitrage Scanner</title>
+
         <style>
-            body {font-family:Arial; background:#111; color:white; padding:15px}
-            .box {background:#222; padding:15px; margin:10px 0; border-radius:10px}
-            h2 {color:#f0b90b}
-            .green {color:#00d084}
+            body {
+                font-family: Arial;
+                background: #111;
+                color: white;
+                padding: 15px;
+            }
+
+            .box {
+                background: #222;
+                padding: 15px;
+                margin: 10px 0;
+                border-radius: 10px;
+            }
+
+            h2 {
+                color: #f0b90b;
+            }
+
+            .green {
+                color: #00d084;
+            }
+
+            .red {
+                color: #ff5555;
+            }
         </style>
     </head>
+
     <body>
         <h2>BINANCE ARBITRAGE SCANNER</h2>
+
         <div class="box">
             <h3>DEMO MODE</h3>
             <p>Starting Balance: $100</p>
             <p id="status">Connecting...</p>
             <p id="prices">Prices loaded: 0</p>
+            <p id="markets">Markets: 0</p>
         </div>
+
         <div class="box">
             <h3>Arbitrage Opportunities</h3>
             <div id="results">Waiting for market data...</div>
         </div>
+
         <script>
         async function refresh() {
             try {
-                let r = await fetch('/api/status');
-                let d = await r.json();
+                const response = await fetch('/api/status');
+                const data = await response.json();
 
                 document.getElementById('status').innerText =
-                    d.connected ? 'LIVE FEED CONNECTED' : 'FEED DISCONNECTED';
+                    data.connected
+                    ? 'LIVE FEED CONNECTED'
+                    : 'FEED DISCONNECTED';
 
                 document.getElementById('prices').innerText =
-                    'Prices loaded: ' + d.prices;
+                    'Prices loaded: ' + data.prices;
 
-                let a = await fetch('/api/arbitrage');
-                let opportunities = await a.json();
+                document.getElementById('markets').innerText =
+                    'Markets: ' + data.markets;
+
+                const result = await fetch('/api/arbitrage');
+                const items = await result.json();
 
                 document.getElementById('results').innerHTML =
-                    opportunities.length
-                    ? opportunities.map(x =>
-                        '<p class="green">' + x.route +
-                        '<br>Profit: $' + x.profit +
-                        ' (' + x.percent + '%)</p>'
-                      ).join('')
+                    items.length
+                    ? items.map(x =>
+                        '<p class="green">' +
+                        x.route +
+                        '<br>Estimated profit: $' + x.profit +
+                        '<br>Estimated return: ' + x.percent + '%' +
+                        '<br>Final balance: $' + x.final_balance +
+                        '</p>'
+                    ).join('')
                     : 'No positive opportunities found.';
-            } catch(e) {
-                document.getElementById('status').innerText = 'Error';
+
+            } catch(error) {
+                document.getElementById('status').innerText =
+                    'Dashboard connection error';
             }
         }
+
         setInterval(refresh, 2000);
         refresh();
         </script>
@@ -227,18 +310,19 @@ def home():
 
 @app.route("/api/status")
 def status():
-    return jsonify({
-        "connected": connected,
-        "prices": len(prices),
-        "markets": len(markets),
-        "last_update": last_update
-    })
+    with lock:
+        return jsonify({
+            "connected": connected,
+            "prices": len(prices),
+            "markets": len(markets),
+            "last_update": last_update
+        })
 
 
 @app.route("/api/arbitrage")
 def arbitrage():
-    scan_opportunities()
-    return jsonify(opportunities)
+    with lock:
+        return jsonify(opportunities)
 
 
 @app.route("/health")
