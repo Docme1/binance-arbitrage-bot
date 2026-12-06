@@ -1,272 +1,211 @@
-import os
-import time
-import threading
 import requests
-
-from flask import Flask, jsonify, render_template_string
+import threading
+import time
+from flask import Flask, jsonify
 
 app = Flask(__name__)
 
-BASE_URL = "https://data-api.binance.vision"
-
-START_BALANCE = 100.0
+API = "https://data-api.binance.vision"
 FEE = 0.001
-SCAN_INTERVAL = 2
+START_BALANCE = 100.0
 
-markets = []
 prices = {}
 opportunities = []
-
-connected = False
-last_update = 0
-
+status = "Starting..."
 lock = threading.Lock()
-
-
-def load_markets():
-    global markets
-
-    r = requests.get(
-        BASE_URL + "/api/v3/exchangeInfo",
-        timeout=30
-    )
-    r.raise_for_status()
-
-    data = r.json()
-
-    markets = [
-        {
-            "symbol": x["symbol"],
-            "base": x["baseAsset"],
-            "quote": x["quoteAsset"]
-        }
-        for x in data["symbols"]
-        if x["status"] == "TRADING"
-        and x["isSpotTradingAllowed"]
-    ]
-
-    return len(markets)
+started = False
 
 
 def fetch_prices():
-    global prices, connected, last_update
+    global prices, status
 
     while True:
         try:
-            r = requests.get(
-                BASE_URL + "/api/v3/ticker/bookTicker",
-                timeout=30
+            response = requests.get(
+                API + "/api/v3/ticker/bookTicker",
+                timeout=20
             )
-            r.raise_for_status()
+            response.raise_for_status()
 
-            data = r.json()
+            data = response.json()
             new_prices = {}
 
             for item in data:
                 symbol = item["symbol"]
 
-                new_prices[symbol] = {
-                    "bid": float(item["bidPrice"]),
-                    "ask": float(item["askPrice"]),
-                    "bid_qty": float(item["bidQty"]),
-                    "ask_qty": float(item["askQty"])
-                }
+                try:
+                    bid = float(item["bidPrice"])
+                    ask = float(item["askPrice"])
+
+                    if bid > 0 and ask > 0:
+                        new_prices[symbol] = {
+                            "bid": bid,
+                            "ask": ask
+                        }
+                except (ValueError, KeyError):
+                    continue
 
             with lock:
                 prices = new_prices
-                connected = True
-                last_update = time.time()
+                status = "Live REST feed connected"
 
             scan_opportunities()
 
-            print("Prices updated:", len(new_prices))
-
         except Exception as error:
-            connected = False
-            print("REST Feed Error:", error)
+            with lock:
+                status = "Feed error: " + str(error)
 
-        time.sleep(SCAN_INTERVAL)
+        time.sleep(5)
 
 
 def scan_opportunities():
     global opportunities
 
     with lock:
-        snapshot = dict(prices)
+        market_data = prices.copy()
 
-    usdt_assets = {
-        m["base"]
-        for m in markets
-        if m["quote"] == "USDT"
-    }
+    markets = {}
+
+    for symbol, data in market_data.items():
+        if symbol.endswith("USDT"):
+            base = symbol[:-4]
+            markets[(base, "USDT")] = data
+
+        elif symbol.startswith("USDT"):
+            quote = symbol[4:]
+            markets[("USDT", quote)] = data
+
+    currencies = set()
+
+    for base, quote in markets:
+        currencies.add(base)
+        currencies.add(quote)
 
     results = []
 
-    for market in markets:
+    def rate(source, target, amount):
+        direct = markets.get((source, target))
 
-        a = market["base"]
-        b = market["quote"]
+        if direct:
+            return amount * direct["bid"]
 
-        if a not in usdt_assets or b not in usdt_assets:
+        reverse = markets.get((target, source))
+
+        if reverse:
+            return amount / reverse["ask"]
+
+        return None
+
+    for a in currencies:
+        if a == "USDT":
             continue
 
-        first = snapshot.get(a + "USDT")
-        cross = snapshot.get(market["symbol"])
-        third = snapshot.get(b + "USDT")
+        for b in currencies:
+            if b in ("USDT", a):
+                continue
 
-        if not first or not cross or not third:
-            continue
+            first = rate("USDT", a, 1)
 
-        if min(first["ask"], cross["bid"], third["bid"]) <= 0:
-            continue
+            if first is None:
+                continue
 
-        coin_a = START_BALANCE / first["ask"]
-        coin_a *= (1 - FEE)
+            second = rate(a, b, first)
 
-        coin_b = coin_a * cross["bid"]
-        coin_b *= (1 - FEE)
+            if second is None:
+                continue
 
-        final_usdt = coin_b * third["bid"]
-        final_usdt *= (1 - FEE)
+            third = rate(b, "USDT", second)
 
-        profit = final_usdt - START_BALANCE
-        percent = profit / START_BALANCE * 100
+            if third is None:
+                continue
 
-        if profit > 0:
-            results.append({
-                "route": f"USDT -> {a} -> {b} -> USDT",
-                "profit": round(profit, 6),
-                "percent": round(percent, 5),
-                "final_balance": round(final_usdt, 6)
-            })
+            final_amount = third * ((1 - FEE) ** 3)
+            profit = (final_amount - 1) * 100
+
+            if profit > 0:
+                results.append({
+                    "route": "USDT → " + a + " → " + b + " → USDT",
+                    "profit": round(profit, 4),
+                    "demo_result": round(
+                        START_BALANCE * (1 + profit / 100), 4
+                    )
+                })
+
+    results.sort(key=lambda x: x["profit"], reverse=True)
 
     with lock:
-        opportunities = sorted(
-            results,
-            key=lambda x: x["profit"],
-            reverse=True
-        )[:20]
+        opportunities = results[:20]
 
 
 @app.route("/")
-def home():
-    return render_template_string("""
+def dashboard():
+    with lock:
+        current_status = status
+        current_prices = len(prices)
+        results = opportunities.copy()
+
+    rows = ""
+
+    for item in results:
+        rows += (
+            "<tr><td>" + item["route"] + "</td>"
+            "<td>" + str(item["profit"]) + "%</td>"
+            "<td>$" + str(item["demo_result"]) + "</td></tr>"
+        )
+
+    return """
     <html>
     <head>
+    <meta http-equiv="refresh" content="10">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>Binance Arbitrage Scanner</title>
+    <title>Binance Arbitrage Demo</title>
     <style>
-    body {
-        background:#111;
-        color:white;
-        font-family:Arial;
-        padding:15px;
-    }
-    .box {
-        background:#222;
-        padding:15px;
-        margin:10px 0;
-        border-radius:10px;
-    }
-    h2 {color:#f0b90b;}
-    .green {color:#00d084;}
+    body {font-family:Arial;background:#101820;color:white;padding:20px}
+    table {width:100%;border-collapse:collapse}
+    td,th {padding:10px;border-bottom:1px solid #555;text-align:left}
     </style>
     </head>
-
     <body>
-    <h2>BINANCE ARBITRAGE SCANNER</h2>
-
-    <div class="box">
-    <h3>DEMO MODE</h3>
-    <p>Starting Balance: $100</p>
-    <p id="status">Connecting...</p>
-    <p id="prices">Prices: 0</p>
-    <p id="markets">Markets: 0</p>
-    </div>
-
-    <div class="box">
-    <h3>Arbitrage Opportunities</h3>
-    <div id="results">Waiting for data...</div>
-    </div>
-
-    <script>
-    async function refresh() {
-        try {
-            let r = await fetch('/api/status');
-            let d = await r.json();
-
-            document.getElementById('status').innerText =
-                d.connected ? 'LIVE FEED CONNECTED' : 'FEED DISCONNECTED';
-
-            document.getElementById('prices').innerText =
-                'Prices: ' + d.prices;
-
-            document.getElementById('markets').innerText =
-                'Markets: ' + d.markets;
-
-            let response = await fetch('/api/arbitrage');
-            let items = await response.json();
-
-            document.getElementById('results').innerHTML =
-                items.length
-                ? items.map(x =>
-                    '<p class="green">' +
-                    x.route +
-                    '<br>Estimated profit: $' + x.profit +
-                    '<br>Return: ' + x.percent + '%' +
-                    '<br>Final balance: $' + x.final_balance +
-                    '</p>'
-                ).join('')
-                : 'No positive opportunities found.';
-
-        } catch(e) {
-            document.getElementById('status').innerText =
-                'Dashboard connection error';
-        }
-    }
-
-    setInterval(refresh, 2000);
-    refresh();
-    </script>
+    <h2>Binance Arbitrage Dashboard</h2>
+    <h3>Mode: DEMO ONLY</h3>
+    <p>Status: """ + current_status + """</p>
+    <p>Markets loaded: """ + str(current_prices) + """</p>
+    <p>Virtual balance: $100</p>
+    <h3>Detected opportunities</h3>
+    <table>
+    <tr><th>Route</th><th>Estimated return</th><th>Demo result</th></tr>
+    """ + rows + """
+    </table>
+    <p>Estimates only. Not executable trading signals.</p>
     </body>
     </html>
-    """)
+    """
 
 
-@app.route("/api/status")
-def status():
+@app.route("/status")
+def get_status():
     with lock:
         return jsonify({
-            "connected": connected,
-            "prices": len(prices),
-            "markets": len(markets),
-            "last_update": last_update
+            "status": status,
+            "markets": len(prices),
+            "opportunities": opportunities
         })
 
 
-@app.route("/api/arbitrage")
-def arbitrage():
-    with lock:
-        return jsonify(opportunities)
+def start_feed():
+    global started
+
+    if not started:
+        started = True
+        thread = threading.Thread(
+            target=fetch_prices,
+            daemon=True
+        )
+        thread.start()
 
 
-@app.route("/health")
-def health():
-    return jsonify({"status": "ok"})
+start_feed()
 
 
 if __name__ == "__main__":
-
-    print("Loading Binance markets...")
-    print("Markets loaded:", load_markets())
-
-    thread = threading.Thread(
-        target=fetch_prices,
-        daemon=True
-    )
-    thread.start()
-
-    app.run(
-        host="0.0.0.0",
-        port=int(os.environ.get("PORT", 5000))
-    )
+    app.run()
