@@ -3,6 +3,7 @@ import json
 import time
 import math
 import threading
+import fcntl
 import requests
 from flask import Flask, jsonify, render_template_string, request
 
@@ -275,6 +276,7 @@ def execute_leg(amount, leg, market_data, price_data):
             "input": amount,
             "spent": cost,
             "dust": amount - cost,
+            "dust_asset": market["quote"],
             "output": received,
             "fee": quantity * FEE_RATE,
             "fee_asset": market["base"]
@@ -304,6 +306,7 @@ def execute_leg(amount, leg, market_data, price_data):
             "quantity": quantity,
             "input": amount,
             "dust": amount - quantity,
+            "dust_asset": market["base"],
             "output": received,
             "fee": notional * FEE_RATE,
             "fee_asset": market["quote"]
@@ -311,15 +314,13 @@ def execute_leg(amount, leg, market_data, price_data):
 
     return None
 
-
 def simulate_route(route, market_data, price_data, balance):
     if balance <= 0:
         return None
 
     amount = balance
     executions = []
-    usdt_dust = 0.0
-    intermediate_dust = []
+    dust_records = []
 
     for index, leg in enumerate(route):
         result = execute_leg(
@@ -331,17 +332,21 @@ def simulate_route(route, market_data, price_data, balance):
 
         executions.append(result)
 
-        if index == 0:
-            usdt_dust = result["dust"]
-
-        elif result["dust"] > 0:
-            intermediate_dust.append({
-                "symbol": leg["symbol"],
-                "side": leg["side"],
-                "quantity": result["dust"]
+        if result["dust"] > 0:
+            dust_records.append({
+                "asset": result["dust_asset"],
+                "quantity": result["dust"],
+                "leg": index + 1
             })
 
         amount = result["output"]
+
+    # Only USDT dust is added to the final balance.
+    usdt_dust = sum(
+        item["quantity"]
+        for item in dust_records
+        if item["asset"] == "USDT"
+    )
 
     final_amount = amount + usdt_dust
     profit = final_amount - balance
@@ -352,7 +357,10 @@ def simulate_route(route, market_data, price_data, balance):
         "profit": profit,
         "profit_percent": profit / balance * 100,
         "usdt_dust": usdt_dust,
-        "intermediate_dust": intermediate_dust
+        "intermediate_dust": [
+            item for item in dust_records
+            if item["asset"] != "USDT"
+        ]
     }
 
 
@@ -496,6 +504,26 @@ def background_scanner():
 def start_scanner():
     global scanner_started
 
+    lock_file = os.path.join(
+        os.path.dirname(os.path.abspath(__file__)),
+        "main7_scanner.lock"
+    )
+
+    try:
+        handle = open(lock_file, "w")
+
+        fcntl.flock(
+            handle,
+            fcntl.LOCK_EX | fcntl.LOCK_NB
+        )
+
+    except BlockingIOError:
+        return
+
+    except Exception as exc:
+        print("Scanner lock error:", exc)
+        return
+
     with lock:
         if scanner_started:
             return
@@ -507,7 +535,6 @@ def start_scanner():
         daemon=True
     )
     thread.start()
-
 
 @app.route("/")
 def dashboard():
