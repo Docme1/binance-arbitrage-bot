@@ -39,7 +39,7 @@ last_error = ""
 last_update = 0
 scanner_status = "Starting"
 scanner_started = False
-scanner_lock_handle = None
+_scanner_lock_handle = None
 trade_times = []
 route_times = {}
 
