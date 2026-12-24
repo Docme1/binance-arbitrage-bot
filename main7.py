@@ -39,6 +39,7 @@ last_error = ""
 last_update = 0
 scanner_status = "Starting"
 scanner_started = False
+scanner_lock_handle = None
 trade_times = []
 route_times = {}
 
@@ -53,19 +54,22 @@ def save_state():
     with lock:
         data = {
             "balance": demo_balance,
-            "trades": demo_trades[:MAX_HISTORY]
+            "trades": demo_trades[:MAX_HISTORY],
+            "trade_times": trade_times,
+            "route_times": route_times
         }
 
-    temp_file = STATE_FILE + ".tmp"
+        temp_file = STATE_FILE + ".tmp"
 
-    with open(temp_file, "w") as f:
-        json.dump(data, f)
+        with open(temp_file, "w") as f:
+            json.dump(data, f)
 
-    os.replace(temp_file, STATE_FILE)
+        os.replace(temp_file, STATE_FILE)
 
 
 def load_state():
     global demo_balance, demo_trades
+    global trade_times, route_times
 
     try:
         with open(STATE_FILE, "r") as f:
@@ -79,6 +83,23 @@ def load_state():
         trades = data.get("trades", [])
         if isinstance(trades, list):
             demo_trades = trades[:MAX_HISTORY]
+
+        saved_times = data.get("trade_times", [])
+        if isinstance(saved_times, list):
+            now = time.time()
+            trade_times = [
+                float(t) for t in saved_times
+                if now - float(t) < 3600
+                and float(t) <= now
+            ]
+
+        saved_routes = data.get("route_times", {})
+        if isinstance(saved_routes, dict):
+            route_times = {
+                str(k): float(v)
+                for k, v in saved_routes.items()
+                if float(v) <= time.time()
+            }
 
     except FileNotFoundError:
         pass
@@ -414,57 +435,61 @@ def record_trade(opportunity, balance):
     now = time.time()
     key = opportunity["route_key"]
 
-    trade_times = [
-        stamp for stamp in trade_times
-        if now - stamp < 3600
-    ]
+    with lock:
+        trade_times = [
+            stamp for stamp in trade_times
+            if now - stamp < 3600
+        ]
 
-    if now - route_times.get(key, 0) < ROUTE_COOLDOWN:
-        return False
+        if now - route_times.get(key, 0) < ROUTE_COOLDOWN:
+            return False
 
-    if len(trade_times) >= MAX_TRADES_PER_HOUR:
-        return False
+        if len(trade_times) >= MAX_TRADES_PER_HOUR:
+            return False
 
-    simulation = simulate_route(
-        opportunity["legs"], markets, prices, balance
-    )
+        if abs(demo_balance - balance) > 1e-8:
+            return False
 
-    if simulation is None:
-        return False
+        simulation = simulate_route(
+            opportunity["legs"], markets, prices, balance
+        )
 
-    if simulation["profit_percent"] < MIN_PROFIT_PERCENT:
-        return False
+        if simulation is None:
+            return False
 
-    if simulation["profit"] <= 0:
-        return False
+        if simulation["profit_percent"] < MIN_PROFIT_PERCENT:
+            return False
 
-    demo_balance = simulation["final_amount"]
+        if simulation["profit"] <= 0:
+            return False
 
-    trade = {
-        "time": time.strftime(
-            "%Y-%m-%d %H:%M:%S UTC", time.gmtime()
-        ),
-        "route": opportunity["route"],
-        "profit_percent": round(
-            simulation["profit_percent"], 5
-        ),
-        "profit": round(simulation["profit"], 8),
-        "starting_balance": round(balance, 8),
-        "final_balance": round(demo_balance, 8),
-        "usdt_dust": simulation["usdt_dust"],
-        "intermediate_dust": simulation["intermediate_dust"],
-        "legs": simulation["legs"]
-    }
+        demo_balance = simulation["final_amount"]
 
-    demo_trades.insert(0, trade)
-    del demo_trades[MAX_HISTORY:]
+        trade = {
+            "time": time.strftime(
+                "%Y-%m-%d %H:%M:%S UTC", time.gmtime()
+            ),
+            "route": opportunity["route"],
+            "profit_percent": round(
+                simulation["profit_percent"], 5
+            ),
+            "profit": round(simulation["profit"], 8),
+            "starting_balance": round(balance, 8),
+            "final_balance": round(demo_balance, 8),
+            "usdt_dust": simulation["usdt_dust"],
+            "intermediate_dust": simulation["intermediate_dust"],
+            "legs": simulation["legs"]
+        }
 
-    trade_times.append(now)
-    route_times[key] = now
+        demo_trades.insert(0, trade)
+        del demo_trades[MAX_HISTORY:]
 
-    save_state()
+        trade_times.append(now)
+        route_times[key] = now
+
+        save_state()
+
     return True
-
 
 def background_scanner():
     global last_opportunities
@@ -502,7 +527,7 @@ def background_scanner():
 
 
 def start_scanner():
-    global scanner_started
+    global scanner_started, _scanner_lock_handle
 
     lock_file = os.path.join(
         os.path.dirname(os.path.abspath(__file__)),
@@ -510,18 +535,23 @@ def start_scanner():
     )
 
     try:
-        handle = open(lock_file, "w")
+        _scanner_lock_handle = open(lock_file, "a")
 
         fcntl.flock(
-            handle,
+            _scanner_lock_handle,
             fcntl.LOCK_EX | fcntl.LOCK_NB
         )
 
     except BlockingIOError:
+        _scanner_lock_handle.close()
+        _scanner_lock_handle = None
         return
 
     except Exception as exc:
         print("Scanner lock error:", exc)
+        if _scanner_lock_handle:
+            _scanner_lock_handle.close()
+            _scanner_lock_handle = None
         return
 
     with lock:
